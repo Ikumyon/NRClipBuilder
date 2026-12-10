@@ -40,8 +40,7 @@ class SvgIconEngine(QIconEngine):
 
 @lru_cache
 def application_icon() -> QIcon:
-    """Use the original multi-resolution ICO for native windows and taskbars."""
-    return QIcon(str(resource("assets/icon.ico")))
+    return QIcon(SvgIconEngine(resource("assets/icon.svg").read_bytes()))
 
 
 @lru_cache

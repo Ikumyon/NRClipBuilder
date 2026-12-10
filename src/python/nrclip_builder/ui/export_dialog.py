@@ -60,6 +60,8 @@ class ExportDialog(QDialog):
         self.track_mode.set_value("tangent" if saved.get("nrclip", {}).get("tangent_mode", False) else "point")
         self.curve_merge = QCheckBox(self.text("curve_merge"))
         self.curve_merge.setChecked(saved.get("nrclip", {}).get("enable_curve_r_merging", True))
+        self.retain_existing = QCheckBox(self.text("export_retain_existing"))
+        self.retain_existing.setChecked(saved.get("nrclip", {}).get("retain_existing", False))
         for format, title, _ in FORMATS:
             content = QWidget()
             content_layout = QVBoxLayout(content)
@@ -77,6 +79,7 @@ class ExportDialog(QDialog):
                 form.addRow(self.text("label_track_mode"), self.track_mode)
                 content_layout.addLayout(form)
                 content_layout.addWidget(self.curve_merge)
+                content_layout.addWidget(self.retain_existing)
             elif format == "pmtiles":
                 for name, key, default in (("min_zoom", "export_min_zoom", 0), ("max_zoom", "export_max_zoom", 14)):
                     spin = QSpinBox()
@@ -133,14 +136,18 @@ class ExportDialog(QDialog):
     def options(self):
         if self.format == "nrclip":
             return {**{key: spin.value() for key, spin in self.nrc.items()},
-                    "tangent_mode": self.track_mode.value() == "tangent", "enable_curve_r_merging": self.curve_merge.isChecked()}
+                    "tangent_mode": self.track_mode.value() == "tangent",
+                    "enable_curve_r_merging": self.curve_merge.isChecked(),
+                    "retain_existing": self.retain_existing.isChecked()}
         if self.format == "pmtiles":
             return {key: spin.value() for key, spin in self.zoom.items()}
         return {}
 
     def settings(self):
         return {"format": self.format, "nrclip": {**{key: spin.value() for key, spin in self.nrc.items()},
-                "tangent_mode": self.track_mode.value() == "tangent", "enable_curve_r_merging": self.curve_merge.isChecked()},
+                "tangent_mode": self.track_mode.value() == "tangent",
+                "enable_curve_r_merging": self.curve_merge.isChecked(),
+                "retain_existing": self.retain_existing.isChecked()},
                 "pmtiles": {key: spin.value() for key, spin in self.zoom.items()}}
 
     def normalize_path(self):
@@ -194,7 +201,8 @@ class ExportDialog(QDialog):
         if not self.save_button.isEnabled():
             return
         path = Path(self.path.text().strip())
-        if path.exists() and QMessageBox.question(self, self.text("export_overwrite_title"), self.text("export_overwrite").format(path=path)) != QMessageBox.StandardButton.Yes:
+        retain = self.format == "nrclip" and self.retain_existing.isChecked()
+        if path.exists() and not retain and QMessageBox.question(self, self.text("export_overwrite_title"), self.text("export_overwrite").format(path=path)) != QMessageBox.StandardButton.Yes:
             return
         self.destination = path
         super().accept()

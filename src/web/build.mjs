@@ -18,7 +18,7 @@ await build({
   target: "es2022",
   minify: true,
   legalComments: "inline",
-  loader: { ".png": "dataurl" },
+  loader: { ".png": "dataurl", ".svg": "dataurl" },
   define: { "process.env.NODE_ENV": '"production"' },
 });
 await copyFile(

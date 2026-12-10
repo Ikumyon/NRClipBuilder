@@ -20,10 +20,12 @@ body,
 #controls button,
 #hint,
 #elevation {
-  background: white;
-  border: 1px solid #bbb;
-  border-radius: 4px;
-  padding: 7px 10px;
+  background: #fff;
+  color: #182434;
+  border: 1px solid #cbd5e1;
+  border-radius: 8px;
+  padding: 8px 11px;
+  box-shadow: 0 2px 8px #152b4820;
 }
 #elevation {
   max-width: 100%;
@@ -36,10 +38,21 @@ body,
   background: #fff5f5;
 }
 #controls button[aria-pressed="true"] {
-  background: #fff3bf;
+  background: #dbeafe;
+  color: #173b67;
+  border-color: #739ccc;
 }
-#controls button:disabled {
-  color: #868e96;
+#controls #bbox {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+#controls #bbox::before {
+  content: "";
+  width: 20px;
+  height: 20px;
+  background: url("../../python/nrclip_builder/resources/assets/icons/bbox-select.svg")
+    center / contain no-repeat;
 }
 .vertex {
   background: #fff;
@@ -60,6 +73,48 @@ body,
 }
 .leaflet-tooltip {
   white-space: pre-line;
+  padding: 8px 11px;
+  border-radius: 8px;
+  border-color: #cbd5e1;
+  color: #182434;
+}
+.leaflet-tooltip.line-tooltip {
+  width: max-content;
+  box-sizing: border-box;
+  overflow: hidden;
+  padding: 6px 12px;
+  background: #fff;
+  box-shadow: 0 2px 9px #18283733;
+}
+.line-tooltip-content {
+  display: grid;
+  gap: 6px;
+}
+.line-measurements {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  margin: 0;
+}
+.line-measurements > * {
+  margin: 0;
+  padding-block: 4px;
+}
+.line-measurements > :nth-child(n + 3) {
+  border-top: 1px solid #e2e8f0;
+}
+.line-measurements dt {
+  padding-right: 12px;
+  color: #526473;
+}
+.line-measurements dd {
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.line-tooltip-note {
+  max-width: 32ch;
+  margin: 0;
+  overflow-wrap: anywhere;
 }
 .leaflet-container {
   background: #e9ecef;

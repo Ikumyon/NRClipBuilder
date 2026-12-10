@@ -29,10 +29,14 @@ if os_name == 'nt':
 
 root = Path(SPECPATH).parent
 is_test_item = run_path(str(root / 'packaging' / 'verify_distribution.py'))['is_test_item']
+build_icon = run_path(str(root / 'packaging' / 'build_icon.py'))['build_icon']
+icon = build_icon(root / 'src/python/nrclip_builder/resources/assets/icon.svg',
+                  Path(workpath) / 'icons', windows=os_name == 'nt')
 datas = collect_data_files('nrclip_builder', excludes=['**/*.pdb', '**/tests/**', '**/fixtures/**']) + collect_data_files('pyproj')
 datas += [(str(root / 'LICENSE'), '.'), (str(root / 'THIRD_PARTY_NOTICES.md'), '.')]
 binaries = collect_dynamic_libs('pyproj')
 if os_name != 'nt':
+    datas.append((str(icon), 'nrclip_builder/resources/assets'))
     fcitx = Path(QLibraryInfo.path(QLibraryInfo.LibraryPath.PluginsPath)) / 'platforminputcontexts' / 'libfcitx5platforminputcontextplugin.so'
     if not fcitx.is_file():
         raise RuntimeError('Fcitx input plugin is missing. Run python packaging/build_fcitx.py before packaging on Linux.')
@@ -58,6 +62,6 @@ a.binaries = [entry for entry in a.binaries if not is_test_item(entry[0]) and _n
 pyz = PYZ(a.pure)
 exe = EXE(pyz, a.scripts, [], exclude_binaries=True, name='NRClipBuilder',
           version=version_info,
-          icon=str(root / 'src' / 'python' / 'nrclip_builder' / 'resources' / 'assets' / 'icon.ico'),
+          icon=str(icon) if os_name == 'nt' else None,
           console=environ.get('NRCLIP_CONSOLE') == '1', strip=False, upx=False)
 coll = COLLECT(exe, a.binaries, a.datas, strip=False, upx=False, name='NRClipBuilder')

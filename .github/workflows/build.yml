@@ -55,6 +55,7 @@ jobs:
         run: |
           npm ci
           npm run format:check
+          npm test
           npm run build
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -65,6 +66,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
+          sudo apt-get install -y xvfb xauth desktop-file-utils
           sudo apt-get install -y libegl1 libopengl0 libxkbcommon-x11-0 libxcb-cursor0 libxcb-icccm4 libxcb-keysyms1 libxcb-shape0 libxcb-xinerama0 libxcb-randr0 libxcb-render-util0 libasound2t64 libnss3 libgbm1 cmake extra-cmake-modules libxkbcommon-dev libxcb1-dev libx11-dev libgl-dev libegl-dev libvulkan-dev libwayland-dev wayland-protocols
       - name: Install build dependencies
         run: python -m pip install -r packaging/requirements-build.txt
@@ -75,6 +77,7 @@ jobs:
         run: |
           cargo fmt --all --check
           cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
       - name: Build and install native wheel
         shell: python
         run: |
@@ -114,6 +117,36 @@ jobs:
                           "--executable", os.environ["EXECUTABLE"]], check=True)
       - name: Verify production distribution excludes all test items
         run: python packaging/verify_distribution.py "${{ matrix.executable }}"
+      - name: Verify the packaged application starts and loads the map
+        env:
+          EXECUTABLE: ${{ matrix.executable }}
+        shell: python
+        run: |
+          import os
+          from pathlib import Path
+          import subprocess
+          import sys
+          from tempfile import TemporaryDirectory
+          executable = Path(os.environ["EXECUTABLE"]).resolve()
+          command = [str(executable), "--verify-startup"]
+          if sys.platform == "linux":
+              from nrclip_builder.desktop_entry import DESKTOP_ID, escape_exec, escape_value
+              from PySide6.QtGui import QImage
+
+              with TemporaryDirectory(prefix="nrclip-desktop-") as data_home:
+                  env = {**os.environ, "XDG_DATA_HOME": data_home}
+                  subprocess.run(["xvfb-run", "-a", *command], env=env, check=True, timeout=120)
+                  desktop = Path(data_home) / "applications" / f"{DESKTOP_ID}.desktop"
+                  subprocess.run(["desktop-file-validate", str(desktop)], check=True)
+                  fields = dict(line.split("=", 1) for line in desktop.read_text(encoding="utf-8").splitlines()[1:])
+                  icon = executable.parent / "_internal/nrclip_builder/resources/assets/nrclipbuilder.png"
+                  if fields.get("Exec") != escape_exec(executable) or fields.get("Icon") != escape_value(str(icon)):
+                      raise RuntimeError(f"Incorrect launcher paths: {fields}")
+                  image = QImage(str(icon))
+                  if image.size().toTuple() != (256, 256):
+                      raise RuntimeError(f"Missing or invalid launcher icon: {icon}")
+          else:
+              subprocess.run(command, check=True, timeout=120)
       - name: Archive Windows
         if: runner.os == 'Windows'
         shell: pwsh

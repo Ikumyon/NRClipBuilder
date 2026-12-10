@@ -349,8 +349,14 @@ fn startup_ready() -> PyResult<()> {
     platform::startup_ready().map_err(error)
 }
 #[pyfunction]
-fn atomic_write(py: Python<'_>, path: String, data: Vec<u8>) -> PyResult<()> {
-    py.detach(move || platform::atomic_write(&path, &data))
+#[pyo3(signature = (path, data, retain_existing = false))]
+fn atomic_write(
+    py: Python<'_>,
+    path: String,
+    data: Vec<u8>,
+    retain_existing: bool,
+) -> PyResult<()> {
+    py.detach(move || platform::atomic_write(&path, &data, retain_existing))
         .map_err(error)
 }
 #[pyfunction]

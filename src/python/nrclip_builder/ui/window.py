@@ -7,7 +7,7 @@ from pathlib import Path
 from PySide6.QtCore import QTimer, Qt, QItemSelectionModel
 from PySide6.QtGui import QAction, QKeySequence, QShortcut, QStandardItem, QStandardItemModel
 from PySide6.QtWidgets import (
-    QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
+    QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDockWidget,
     QFileDialog, QFormLayout, QHBoxLayout, QInputDialog, QLabel,
     QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox,
     QPushButton, QScrollArea, QSlider, QSplitter, QTabWidget, QTableView, QToolBar, QToolButton, QVBoxLayout, QWidget,
@@ -31,6 +31,7 @@ class MainWindow(QMainWindow):
         self.locale = Localisation(self)
         self.bindings = []
         self.refreshing = False
+        self.naming_draft = False
         self.closing = False
         self.close_allowed = False
         self.history_signature = None
@@ -101,21 +102,22 @@ class MainWindow(QMainWindow):
 
     def build_ui(self):
         splitter = QSplitter()
+        splitter.setChildrenCollapsible(False)
+        splitter.setHandleWidth(6)
         self.setCentralWidget(splitter)
         sidebar = QWidget()
         side = QVBoxLayout(sidebar)
+        side.setContentsMargins(12, 12, 12, 12)
+        side.setSpacing(10)
         self.languages = QComboBox()
         for code, strings in sorted(self.locale.catalogues.items()):
             self.languages.addItem(strings.get("lang_name", code), code)
         self.languages.currentIndexChanged.connect(self.change_language)
         side.addWidget(self.languages)
-        self.left_tabs = QTabWidget()
-        self.left_tabs.setIconSize(ICON_SIZE)
-        side.addWidget(self.left_tabs)
         splitter.addWidget(sidebar)
+        splitter.addWidget(self.map)
         self.tabs = QTabWidget()
         self.tabs.setIconSize(ICON_SIZE)
-        self.tabs.addTab(self.map, "Map")
         self.table = QTableView()
         self.table.setModel(self.table_model)
         self.table.setAlternatingRowColors(True)
@@ -134,11 +136,23 @@ class MainWindow(QMainWindow):
         self.button(layout, "delete_history_btn", self.delete_history)
         self.button(layout, "clear_history_btn", self.clear_history)
         self.tabs.addTab(history, icon("history"), "History")
-        splitter.addWidget(self.tabs)
-        splitter.setSizes([330, 950])
+        self.details_dock = QDockWidget(self)
+        self.details_dock.setAllowedAreas(Qt.DockWidgetArea.BottomDockWidgetArea)
+        self.details_dock.setFeatures(QDockWidget.DockWidgetFeature.DockWidgetClosable)
+        self.details_dock.setWidget(self.tabs)
+        self.addDockWidget(Qt.DockWidgetArea.BottomDockWidgetArea, self.details_dock)
+        self.details_dock.hide()
 
         layers = QWidget()
         layout = QVBoxLayout(layers)
+        layout.setContentsMargins(0, 0, 0, 0)
+        heading = QHBoxLayout()
+        layer_icon = QLabel()
+        layer_icon.setPixmap(icon("layers").pixmap(ICON_SIZE))
+        heading.addWidget(layer_icon)
+        heading.addWidget(self.panel_title("left_tab_layers"), 1)
+        layout.addLayout(heading)
+        side.addWidget(layers, 1)
         self.layer_list = QListWidget()
         self.layer_list.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)
         self.layer_list.itemChanged.connect(self.layer_changed)
@@ -163,17 +177,15 @@ class MainWindow(QMainWindow):
                 row.addStretch()
             self.icon_button(row, key, callback, asset, default)
         layout.addWidget(actions)
+        filters = QWidget()
+        layout = QVBoxLayout(filters)
+        layout.setContentsMargins(12, 12, 12, 12)
+        layout.addWidget(self.panel_title("left_tab_filter"))
         form = QFormLayout()
         self.opacity = QSlider(Qt.Orientation.Horizontal)
         self.opacity.setRange(0, 100)
         self.opacity.valueChanged.connect(self.opacity_changed)
         self.form_field(form, "label_opacity", self.opacity)
-        layout.addLayout(form)
-        self.left_tabs.addTab(layers, icon("layers"), "Layers")
-
-        filters = QWidget()
-        layout = QVBoxLayout(filters)
-        form = QFormLayout()
         self.keywords = self.form_field(form, "label_keyword", QLineEdit())
         self.fields = self.form_field(form, "label_fields", QLineEdit())
         self.excludes = self.form_field(form, "label_exclude", QLineEdit())
@@ -207,11 +219,16 @@ class MainWindow(QMainWindow):
         filter_scroll.setWidgetResizable(True)
         filter_scroll.setFrameShape(QScrollArea.Shape.NoFrame)
         filter_scroll.setWidget(filters)
-        self.left_tabs.addTab(filter_scroll, icon("filter"), "Filter")
+        splitter.addWidget(filter_scroll)
+        splitter.setStretchFactor(0, 0)
+        splitter.setStretchFactor(1, 1)
+        splitter.setStretchFactor(2, 0)
+        splitter.setSizes([260, 760, 245])
 
         toolbar = QToolBar()
+        toolbar.setMovable(False)
         toolbar.setIconSize(ICON_SIZE)
-        toolbar.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
+        toolbar.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self.addToolBar(toolbar)
         self.draw_action = QAction(self)
         self.draw_action.setIcon(icon("pencil-line"))
@@ -236,6 +253,14 @@ class MainWindow(QMainWindow):
         self.cancel_action.triggered.connect(self.service.jobs.cancel)
         toolbar.addAction(self.cancel_action)
         self.cancel_action.setEnabled(False)
+        toolbar.addSeparator()
+        fetch_osm = self.bind(QAction(icon("map-plus"), "", self), "map_fetch_osm_btn")
+        fetch_osm.triggered.connect(lambda: self.call(self.service.fetch_osm))
+        toolbar.addAction(fetch_osm)
+        for index, key, asset in ((0, "tab_table", "attribute-table"), (1, "tab_history", "history")):
+            action = self.bind(QAction(icon(asset), "", self), key)
+            action.triggered.connect(lambda checked=False, index=index: self.show_details(index))
+            toolbar.addAction(action)
         self.undo_shortcut = QShortcut(QKeySequence.StandardKey.Undo, self)
         self.undo_shortcut.activated.connect(lambda: self.call(self.service.undo_edit))
         self.redo_shortcut = QShortcut(QKeySequence("Ctrl+Y"), self)
@@ -246,7 +271,8 @@ class MainWindow(QMainWindow):
         self.prev_structure_shortcut.activated.connect(lambda: self.structure.step(-1))
 
         self.file_menu = self.menuBar().addMenu("File")
-        for key, callback in (("action_open", self.open_data), ("export_action", self.export), ("action_open_html", self.preview), ("action_quit", self.close)):
+        for key, callback in (("action_open", self.open_data), ("version_history", self.open_version_history),
+                              ("export_action", self.export), ("action_open_html", self.preview), ("action_quit", self.close)):
             action = self.bind(QAction(self), key)
             asset = {"action_open": "folder-open-line", "export_action": "arrow-down-to-line", "action_open_html": "browser-preview"}.get(key)
             if asset:
@@ -254,6 +280,21 @@ class MainWindow(QMainWindow):
                 action.setIconVisibleInMenu(True)
             action.triggered.connect(lambda checked=False, callback=callback: self.call(callback))
             self.file_menu.addAction(action)
+
+    def panel_title(self, key):
+        title = self.bind(QLabel(), key)
+        font = title.font()
+        font.setBold(True)
+        font.setPointSizeF(font.pointSizeF() + 2)
+        title.setFont(font)
+        return title
+
+    def show_details(self, index):
+        if self.details_dock.isVisible() and self.tabs.currentIndex() == index:
+            self.details_dock.hide()
+        else:
+            self.tabs.setCurrentIndex(index)
+            self.details_dock.show()
 
     def call(self, callback):
         try:
@@ -268,7 +309,8 @@ class MainWindow(QMainWindow):
             self.setEnabled(True)
         message = str(message)
         summary, _, details = message.partition("\n")
-        if summary not in {self.locale.text("session_restore_failed"), self.locale.text("session_open_single")}:
+        if summary not in {self.locale.text("session_restore_failed"), self.locale.text("session_open_single"),
+                           self.locale.text("version_save_failed")}:
             summary, details = self.locale.text("operation_failed"), message
         box = QMessageBox(QMessageBox.Icon.Critical, self.locale.text("dialog_error"), summary, parent=self)
         if details:
@@ -297,10 +339,9 @@ class MainWindow(QMainWindow):
         self.service.strings = self.locale.strings
         for setter, key, default in self.bindings:
             setter(self.locale.text(key, default))
-        for index, key in enumerate(("left_tab_layers", "left_tab_filter")):
-            self.left_tabs.setTabText(index, self.locale.text(key))
-        for index, key in enumerate(("tab_map", "tab_table", "tab_history")):
+        for index, key in enumerate(("tab_table", "tab_history")):
             self.tabs.setTabText(index, self.locale.text(key))
+        self.details_dock.setWindowTitle(self.locale.text("workspace_details"))
         self.file_menu.setTitle(self.locale.text("menu_file"))
         self.setWindowTitle(f"{self.locale.text('window_title')} {__version__}")
         self.structure.set_labels({value: self.locale.text("structure_" + value) for value in self.structure.VALUES})
@@ -437,14 +478,45 @@ class MainWindow(QMainWindow):
         self.service.open_paths(paths)
 
     def confirm_session(self, payload):
+        self.confirm_session_replacement(self.locale.text("session_open_title"),
+                                         lambda: self.service.restore_session(payload))
+
+    def confirm_session_replacement(self, title, restore):
         if self.closing:
             return
-        answer = QMessageBox.question(self, self.locale.text("session_open_title"),
-                                      self.locale.text("session_open_confirm"),
+        answer = QMessageBox.question(self, title, self.locale.text("session_open_confirm"),
                                       QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                                       QMessageBox.StandardButton.No)
         if answer == QMessageBox.StandardButton.Yes:
-            self.service.restore_session(payload)
+            restore()
+
+    def open_version_history(self):
+        title = self.locale.text("version_history")
+        versions = self.service.repository.versions()
+        if not versions:
+            QMessageBox.information(self, title, self.locale.text("version_history_empty"))
+            return
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle(title)
+        layout = QVBoxLayout(dialog)
+        entries = QListWidget(dialog)
+        for saved_at, reason, path in versions:
+            local_time = saved_at.astimezone().strftime("%Y-%m-%d %H:%M:%S")
+            item = QListWidgetItem(f"{local_time}  {self.locale.text('version_reason_' + reason)}")
+            item.setData(Qt.ItemDataRole.UserRole, path)
+            entries.addItem(item)
+        entries.setCurrentRow(0)
+        layout.addWidget(entries)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
+        buttons.addButton(self.locale.text("version_restore"), QDialogButtonBox.ButtonRole.AcceptRole)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        entries.itemDoubleClicked.connect(lambda _: dialog.accept())
+        layout.addWidget(buttons)
+        if dialog.exec() == QDialog.DialogCode.Accepted and entries.currentItem():
+            path = entries.currentItem().data(Qt.ItemDataRole.UserRole)
+            self.confirm_session_replacement(title, lambda: self.service.restore_version(path))
 
     def session_restored(self):
         self.draw_action.setChecked(False)
@@ -530,20 +602,24 @@ class MainWindow(QMainWindow):
             self.service.delete_history({item["id"] for item in self.service.state.history})
 
     def finish_draft(self):
-        if not self.service.state.draft.get("segments"):
+        if self.naming_draft or self.service.draft_committing or not self.service.state.draft.get("segments"):
             return
-        name, ok = QInputDialog.getText(self, self.locale.text("dialog_drawn_line_title"), self.locale.text("dialog_drawn_line_prompt"))
+        self.naming_draft = True
+        try:
+            name, ok = QInputDialog.getText(self, self.locale.text("dialog_drawn_line_title"),
+                                          self.locale.text("dialog_drawn_line_prompt"))
+        finally:
+            self.naming_draft = False
         if ok and name.strip():
             self.draw_action.setChecked(False)
-            self.service.finish_draft(name.strip())
-            self.map.send({"type": "draft", "draft": self.service.state.draft})
+            self.call(lambda: self.service.finish_draft(name))
 
     def cancel_draft(self):
-        if self.service.state.draft.get("points") and QMessageBox.question(self, self.locale.text("cancel_drawing", "Discard Draft"), self.locale.text("discard_draft_confirm", "Discard the unfinished line?")) != QMessageBox.StandardButton.Yes:
+        if self.service.draft_committing or not self.service.state.draft.get("points"):
             return
-        self.service.state.draft = {"points": [], "segments": []}
-        self.service.touch(False)
-        self.map.send({"type": "draft", "draft": self.service.state.draft})
+        if QMessageBox.question(self, self.locale.text("cancel_drawing", "Discard Draft"),
+                                self.locale.text("discard_draft_confirm", "Discard the unfinished line?")) == QMessageBox.StandardButton.Yes:
+            self.service.discard_draft()
 
     def export(self, history_id=None):
         request = self.service.prepare_export(history_id)
@@ -571,8 +647,6 @@ class MainWindow(QMainWindow):
             if kind == "bbox":
                 self.service.set_bbox(event["bbox"])
                 self.filter_changed()
-            elif kind == "fetch_osm":
-                self.service.fetch_osm()
             elif kind == "draft":
                 self.service.state.draft = event["draft"]
                 self.service.touch(False, notify=False)

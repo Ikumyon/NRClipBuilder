@@ -12,7 +12,6 @@ function App() {
     null,
   );
   const emit = useRef<(event: MapEvent) => void>(() => {});
-  const [connected, setConnected] = useState(false);
   const [controls, setControls] = useState<ControlsState>({
     strings: {},
     selecting: false,
@@ -30,7 +29,7 @@ function App() {
     );
     controller.current = map;
     window.nrclipMap = { inspect: map.inspect };
-    const backend = connectBackend(map.command, () => setConnected(true));
+    const backend = connectBackend(map.command);
     emit.current = backend.emit;
     return () => {
       backend.dispose();
@@ -54,13 +53,6 @@ function App() {
           onClick={() => controller.current?.toggleBBox()}
         >
           {label("map_select_btn", "Select BBox")}
-        </button>
-        <button
-          id="osm"
-          disabled={!connected}
-          onClick={() => emit.current({ type: "fetch_osm" })}
-        >
-          {label("map_fetch_osm_btn", "Fetch OSM")}
         </button>
         {controls.hint && (
           <span id="hint" role="status">

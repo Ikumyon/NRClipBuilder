@@ -4,7 +4,13 @@ import {
   createElevationSampler,
   ElevationSampleError,
 } from "./elevation-sampler.ts";
-import { draftSegments, geometryVertices, lineStyle } from "./geometry.ts";
+import {
+  draftSegments,
+  geometryVertices,
+  lineStyle,
+  structureOf,
+} from "./geometry.ts";
+import { continuousLineNetwork, lineLength } from "./line-profile.ts";
 import type {
   BBox,
   Collection,
@@ -29,6 +35,7 @@ export function createMapController(
 ) {
   const map = L.map(container, {
     preferCanvas: true,
+    renderer: L.canvas({ tolerance: 6 }),
   }).setView([35.68, 139.76], 6);
   const resize = new ResizeObserver(() => map.invalidateSize());
   resize.observe(container);
@@ -37,12 +44,15 @@ export function createMapController(
     group: L.GeoJSON<Properties>;
     features: Map<string, FeatureEntry>;
     kind: LayerPayload["kind"];
+    opacity: number;
+    profiles?: StructureProfiles;
   };
   const dataLayers = new Map<string, DataEntry>(),
     tileLayers = new Map<string, { url: string; group: L.TileLayer }>();
+  const visibleProfiles: StructureProfiles = {};
   const historyBounds = L.layerGroup().addTo(map),
     boundsHandles = L.layerGroup().addTo(map);
-  const drawing = L.layerGroup().addTo(map),
+  const drawing = L.featureGroup().addTo(map),
     draftVertices = L.layerGroup().addTo(map),
     vertices = L.layerGroup().addTo(map);
   let selected: string | null = null;
@@ -111,23 +121,265 @@ export function createMapController(
     node.textContent = String(text);
     return node;
   }
-  function segmentInfo(start: Position, end: Position): HTMLElement {
-    const node = escapeNode("");
-    const distance = map.distance(latlng(start), latlng(end));
-    const prefix = `${label("map_distance", "Distance")}: ${distance.toFixed(1)} m`;
-    node.textContent = `${prefix}\n${label("map_slope", "Gradient")}: …`;
-    const first = start.slice(),
-      last = end.slice();
-    void Promise.all([sampler.sample(first), sampler.sample(last)])
+  const distanceBetween = (a: Position, b: Position) =>
+    map.distance(latlng(a), latlng(b));
+
+  type LineNetwork = ReturnType<typeof continuousLineNetwork>;
+  type ContinuousStructure = Exclude<Structure, "ground">;
+  type StructureProfiles = Partial<Record<ContinuousStructure, LineNetwork>>;
+
+  function lineInfo(
+    line: Position[],
+    bridge?: Promise<(offset: number) => number>,
+  ): HTMLElement {
+    const node = document.createElement("dl");
+    node.className = "line-measurements";
+    function addMeasurement(title: string, value: string) {
+      const term = document.createElement("dt");
+      term.textContent = title;
+      const detail = document.createElement("dd");
+      detail.textContent = value;
+      node.append(term, detail);
+      return detail;
+    }
+    const distance = lineLength(line, distanceBetween);
+    const elevation = addMeasurement(label("map_elevation", "Elevation"), "…");
+    addMeasurement(
+      label("map_distance", "Distance"),
+      `${distance.toFixed(1)} m`,
+    );
+    const slope = addMeasurement(label("map_slope", "Gradient"), "…");
+    const elevations = bridge
+      ? bridge.then((height) => [height(0), height(distance)])
+      : Promise.all([sampler.sample(line[0]), sampler.sample(line.at(-1)!)]);
+    void elevations
       .then(([a, b]) => {
         if (disposed) return;
-        node.textContent = `${label("map_elevation", "Elevation")}: ${a} m → ${b} m\n${prefix}\n${label("map_slope", "Gradient")}: ${distance > 0 ? (((b - a) / distance) * 1000).toFixed(1) + " ‰" : "—"}`;
+        elevation.textContent = `${a.toFixed(1)} m → ${b.toFixed(1)} m`;
+        if (distance > 0) {
+          const gradient = (((b - a) / distance) * 1000).toFixed(1);
+          slope.textContent = `${Number(gradient) > 0 ? "+" : ""}${gradient} ‰`;
+        } else {
+          slope.textContent = "—";
+        }
       })
       .catch((error: unknown) => {
-        if (!disposed)
-          node.textContent = `${prefix}\n${sampleErrorText(error)}`;
+        if (disposed) return;
+        elevation.textContent = "—";
+        slope.textContent = "—";
+        const message = document.createElement("p");
+        message.className = "line-tooltip-note";
+        message.textContent = profileErrorText(error);
+        node.after(message);
       });
     return node;
+  }
+  function profileErrorText(error: unknown) {
+    return error instanceof Error && error.message === "ambiguous_line"
+      ? label("map_line_profile_unavailable", "Line profile unavailable")
+      : sampleErrorText(error);
+  }
+
+  function positionOnLine(line: Position[], cursor: L.LatLng) {
+    const target = map.latLngToLayerPoint(cursor);
+    let nearest = { point: line[0], offset: 0, pixels: Infinity };
+    let offset = 0;
+    for (let index = 1; index < line.length; index++) {
+      const start = map.latLngToLayerPoint(latlng(line[index - 1]));
+      const vector = map
+        .latLngToLayerPoint(latlng(line[index]))
+        .subtract(start);
+      const delta = target.subtract(start);
+      const squared = vector.x ** 2 + vector.y ** 2;
+      const fraction = squared
+        ? Math.max(
+            0,
+            Math.min(1, (delta.x * vector.x + delta.y * vector.y) / squared),
+          )
+        : 0;
+      const point = start.add(vector.multiplyBy(fraction));
+      const pixels = point.distanceTo(target);
+      const length = distanceBetween(line[index - 1], line[index]);
+      if (pixels < nearest.pixels) {
+        nearest = {
+          point: coordinate(map.layerPointToLatLng(point)),
+          offset: offset + length * fraction,
+          pixels,
+        };
+      }
+      offset += length;
+    }
+    return nearest;
+  }
+
+  function bindLineHover(
+    path: L.Layer,
+    lines: Position[][],
+    properties: Properties,
+    structure: Structure,
+    profile?: () => LineNetwork,
+  ) {
+    let profiles: Promise<(offset: number) => number>[] = [];
+    let clearance: HTMLElement | undefined;
+    let measuredLines: Position[][] = [];
+    let highlight: L.Polyline | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let revision = 0;
+    const depth = properties.girder_depth_m;
+    const hasDepth =
+      typeof depth === "number" && Number.isFinite(depth) && depth >= 0;
+    const clearanceLabel = () =>
+      hasDepth
+        ? label(
+            "map_under_bridge_clearance",
+            "Under-bridge clearance (estimate)",
+          )
+        : label("map_track_above_ground", "Track above ground (estimate)");
+    function clearPending() {
+      if (timer !== undefined) clearTimeout(timer);
+      revision++;
+    }
+    function tooltipContent() {
+      const node = document.createElement("div");
+      node.className = "line-tooltip-content";
+      const metadata = escapeNode(
+        Object.entries(properties)
+          .filter(
+            ([key]) =>
+              key !== "_manual_line_id" && key !== "_manual_line_order",
+          )
+          .map(([key, value]) => `${key}: ${value}`)
+          .join("\n"),
+      );
+      if (metadata.textContent) {
+        metadata.className = "line-tooltip-note";
+        node.append(metadata);
+      }
+      const network = profile?.();
+      profiles =
+        network && structure === "bridge"
+          ? lines.map((line) => network(line, sampler.sample))
+          : [];
+      measuredLines = [];
+      if (network) {
+        const measuredParts = new Set<Position[]>();
+        for (const line of lines) {
+          if (measuredParts.has(line)) continue;
+          try {
+            const span = network.span(line);
+            for (const part of span.parts) measuredParts.add(part);
+            measuredLines.push(span.coordinates);
+            node.append(lineInfo(span.coordinates));
+          } catch (error) {
+            measuredLines.push(line);
+            node.append(lineInfo(line, Promise.reject(error)));
+          }
+        }
+      } else {
+        measuredLines = lines;
+        for (const line of lines) {
+          node.append(lineInfo(line));
+        }
+      }
+      if (profiles.length) {
+        for (const pending of profiles) void pending.catch(() => {});
+        clearance = escapeNode(`${clearanceLabel()}: …`);
+        clearance.className = "line-tooltip-note";
+        node.append(clearance);
+      }
+      return node;
+    }
+    path.bindTooltip(tooltipContent, {
+      className: "line-tooltip",
+      direction: "center",
+      sticky: true,
+      opacity: 1,
+    });
+    let stopPositioning: (() => void) | undefined;
+    path.on("tooltipopen", ({ tooltip }) => {
+      const element = tooltip.getElement();
+      if (!element) return;
+      if (measuredLines.length) {
+        highlight = L.polyline(
+          measuredLines.map((line) => line.map(latlng)),
+          { color: "#ffae00", weight: 7, opacity: 0.95, interactive: false },
+        ).addTo(map);
+      }
+      const margin = 8;
+      const gap = 12;
+      const position = () => {
+        const anchor = tooltip.getLatLng();
+        if (!anchor || !tooltip.isOpen()) return;
+        const size = map.getSize();
+        element.style.maxWidth = `${Math.max(0, size.x - margin * 2)}px`;
+        element.style.maxHeight = `${Math.max(0, size.y - margin * 2)}px`;
+        const point = map.latLngToContainerPoint(anchor);
+        const width = element.offsetWidth;
+        const height = element.offsetHeight;
+        let left = point.x - width / 2;
+        let top = point.y - height / 2;
+        if (point.x + gap + width <= size.x - margin) {
+          left = point.x + gap;
+        } else if (point.x - gap - width >= margin) {
+          left = point.x - gap - width;
+        } else {
+          top =
+            point.y + gap + height <= size.y - margin
+              ? point.y + gap
+              : point.y - gap - height;
+        }
+        left = Math.max(margin, Math.min(left, size.x - margin - width));
+        top = Math.max(margin, Math.min(top, size.y - margin - height));
+        tooltip.setLatLng(anchor);
+        element.style.translate = `${left - point.x + width / 2}px ${top - point.y + height / 2}px`;
+      };
+      const observer = new ResizeObserver(position);
+      observer.observe(element);
+      path.on("mousemove", position);
+      map.on("move resize", position);
+      stopPositioning = () => {
+        observer.disconnect();
+        path.off("mousemove", position);
+        map.off("move resize", position);
+      };
+      position();
+    });
+    path.on("mousemove", (event: L.LeafletMouseEvent) => {
+      if (!clearance) return;
+      clearPending();
+      const current = revision;
+      const output = clearance;
+      timer = setTimeout(() => {
+        const locations = lines.map((line) =>
+          positionOnLine(line, event.latlng),
+        );
+        const index = locations.reduce(
+          (best, candidate, i) =>
+            candidate.pixels < locations[best].pixels ? i : best,
+          0,
+        );
+        const location = locations[index];
+        void Promise.all([profiles[index], sampler.sample(location.point)])
+          .then(([height, ground]) => {
+            if (current !== revision || disposed) return;
+            const value =
+              height(location.offset) - ground - (hasDepth ? depth : 0);
+            output.textContent = `${clearanceLabel()}: ${value.toFixed(1)} m`;
+          })
+          .catch((error: unknown) => {
+            if (current === revision && !disposed)
+              output.textContent = `${clearanceLabel()}: ${profileErrorText(error)}`;
+          });
+      }, 200);
+    });
+    path.on("tooltipclose remove", () => {
+      highlight?.remove();
+      highlight = undefined;
+      stopPositioning?.();
+      stopPositioning = undefined;
+      clearPending();
+      clearance = undefined;
+    });
   }
   function sampleErrorText(error: unknown) {
     return formatElevationError(
@@ -143,6 +395,28 @@ export function createMapController(
     if (geometry.type === "GeometryCollection")
       return geometry.geometries.flatMap(editableLines);
     return [];
+  }
+
+  function structureLines(dataset: DataEntry, structure: ContinuousStructure) {
+    return [...dataset.features.values()].flatMap(({ feature }) =>
+      structureOf(feature.properties) === structure
+        ? editableLines(feature.geometry).filter((line) => line.length > 1)
+        : [],
+    );
+  }
+
+  function datasetProfile(dataset: DataEntry, structure: ContinuousStructure) {
+    if (dataset.kind === "history")
+      return ((dataset.profiles ??= {})[structure] ??= continuousLineNetwork(
+        structureLines(dataset, structure),
+        distanceBetween,
+      ));
+    return (visibleProfiles[structure] ??= continuousLineNetwork(
+      [...dataLayers.values()]
+        .filter((entry) => entry.kind === "data" && map.hasLayer(entry.group))
+        .flatMap((entry) => structureLines(entry, structure)),
+      distanceBetween,
+    ));
   }
   function selectFeature(layerId: string, feature: MapFeature) {
     vertices.clearLayers();
@@ -186,6 +460,8 @@ export function createMapController(
 
   function update(payload: MapPayload) {
     selected = payload.selected;
+    delete visibleProfiles.bridge;
+    delete visibleProfiles.tunnel;
     const alive = new Set(payload.layers.map((layer) => layer.id));
     for (const [id, entry] of dataLayers)
       if (!alive.has(id)) {
@@ -198,6 +474,7 @@ export function createMapController(
         tileLayers.delete(id);
       }
     let order = 300;
+    const visibleData: DataEntry[] = [];
     for (const layer of payload.layers) {
       if (layer.kind === "tile") {
         let entry = tileLayers.get(layer.id);
@@ -221,23 +498,11 @@ export function createMapController(
         else map.removeLayer(entry.group);
         continue;
       }
-      const paneName = "layer-" + layer.id;
-      const pane = map.getPane(paneName) ?? map.createPane(paneName);
-      pane.style.zIndex = String(order++);
-      pane.style.opacity = String(layer.opacity);
       let entry = dataLayers.get(layer.id);
       if (!entry) {
         const features = new Map<string, FeatureEntry>();
         const group = L.geoJSON<Properties>(undefined, {
-          pane: paneName,
-          style: (feature) =>
-            lineStyle(
-              feature?.properties || {},
-              layer.kind === "history",
-              layer.name.toLowerCase().includes("osm"),
-            ),
-          pointToLayer: (_, p) =>
-            L.circleMarker(p, { radius: 4, pane: paneName }),
+          pointToLayer: (_, p) => L.circleMarker(p, { radius: 4 }),
           onEachFeature: (feature, path) => {
             const typed = feature as MapFeature;
             features.set(typed.id, {
@@ -250,28 +515,26 @@ export function createMapController(
               L.DomEvent.stopPropagation(event);
               selectFeature(layer.id, typed);
             });
-            path.bindTooltip(() => {
-              const node = escapeNode(
-                Object.entries(feature.properties || {})
-                  .map(([k, v]) => k + ": " + v)
-                  .join("\n"),
-              );
-              if (typed.properties._manual_segment === true) {
-                for (const line of editableLines(typed.geometry)) {
-                  if (line.length > 1) {
-                    node.append("\n");
-                    node.appendChild(segmentInfo(line[0], line.at(-1)!));
-                  }
-                }
-              }
-              return node;
-            });
+            const lines = editableLines(typed.geometry).filter(
+              (line) => line.length > 1,
+            );
+            const structure = structureOf(typed.properties);
+            bindLineHover(
+              path,
+              lines,
+              typed.properties,
+              structure,
+              structure === "ground"
+                ? undefined
+                : () => datasetProfile(dataLayers.get(layer.id)!, structure),
+            );
           },
         });
-        entry = { group, features, kind: layer.kind };
+        entry = { group, features, kind: layer.kind, opacity: -1 };
         dataLayers.set(layer.id, entry);
       }
       if (layer.geojson) {
+        entry.profiles = undefined;
         const geojson: Collection =
           typeof layer.geojson === "string"
             ? JSON.parse(layer.geojson)
@@ -291,9 +554,28 @@ export function createMapController(
             entry.features.delete(id);
           }
       }
-      if (layer.visible) entry.group.addTo(map);
-      else map.removeLayer(entry.group);
+      if (layer.geojson || entry.opacity !== layer.opacity) {
+        entry.opacity = layer.opacity;
+        entry.group.setStyle((feature) => {
+          const style = lineStyle(
+            feature?.properties || {},
+            layer.kind === "history",
+            layer.name.toLowerCase().includes("osm"),
+          );
+          return {
+            ...style,
+            opacity: style.opacity * layer.opacity,
+            fillOpacity: 0.2 * layer.opacity,
+          };
+        });
+      }
+      if (layer.visible) {
+        entry.group.addTo(map);
+        visibleData.push(entry);
+      } else map.removeLayer(entry.group);
     }
+    for (const entry of visibleData) entry.group.bringToFront();
+    drawing.bringToFront();
     vertices.clearLayers();
     editTarget = null;
     setBBox(payload.bbox);
@@ -444,18 +726,36 @@ export function createMapController(
     }
     return result;
   }
-  function renderDraft() {
+  function renderDraftLines() {
     drawing.clearLayers();
-    draftVertices.clearLayers();
-    for (const segment of segments)
-      L.polyline(
+    const networks: StructureProfiles = {};
+    for (const segment of segments) {
+      const structure = segment.structure;
+      const path = L.polyline(
         segment.coordinates.map(latlng),
         lineStyle({ [segment.structure]: "yes" }),
-      )
-        .bindTooltip(() =>
-          segmentInfo(segment.coordinates[0], segment.coordinates[1]),
-        )
-        .addTo(drawing);
+      ).addTo(drawing);
+      bindLineHover(
+        path,
+        [segment.coordinates],
+        {},
+        structure,
+        structure === "ground"
+          ? undefined
+          : () =>
+              (networks[structure] ??= continuousLineNetwork(
+                segments
+                  .filter((item) => item.structure === structure)
+                  .map((item) => item.coordinates),
+                distanceBetween,
+              )),
+      );
+    }
+  }
+
+  function renderDraft() {
+    renderDraftLines();
+    draftVertices.clearLayers();
     points.forEach((p, index) => {
       const marker = L.marker(latlng(p), {
         draggable: drawMode,
@@ -465,16 +765,7 @@ export function createMapController(
         marker.setLatLng(nearestPoint(marker.getLatLng()));
         points[index] = coordinate(marker.getLatLng());
         rebuildSegments();
-        drawing.clearLayers();
-        for (const segment of segments)
-          L.polyline(
-            segment.coordinates.map(latlng),
-            lineStyle({ [segment.structure]: "yes" }),
-          )
-            .bindTooltip(() =>
-              segmentInfo(segment.coordinates[0], segment.coordinates[1]),
-            )
-            .addTo(drawing);
+        renderDraftLines();
         renderDrawPreview();
       });
       marker.on("dragend", () => {
@@ -600,8 +891,17 @@ export function createMapController(
     clearTimeout(elevationTimer);
     const sequence = ++elevationSequence;
     const p = drawMode ? nearestPoint(cursor) : cursor;
-    const previous = drawMode ? points.at(-1)?.slice() : undefined;
-    const distance = previous ? map.distance(latlng(previous), p) : 0;
+    const last = drawMode ? points.at(-1) : undefined;
+    let previous = last;
+    let distance = last ? distanceBetween(last, coordinate(p)) : 0;
+    if (last && structure !== "ground") {
+      for (let index = segments.length - 1; index >= 0; index--) {
+        const segment = segments[index];
+        if (segment.structure !== structure) break;
+        previous = segment.coordinates[0];
+        distance += lineLength(segment.coordinates, distanceBetween);
+      }
+    }
     function measurementText(height: string, gradient: string) {
       let text = label("map_elevation", "Elevation") + ": " + height;
       if (previous)
@@ -673,6 +973,7 @@ export function createMapController(
     if (message.type === "structure") {
       structure = message.value;
       renderDrawPreview();
+      if (drawMode && drawCursor) scheduleElevation(drawCursor, 0);
       if (editTarget) {
         const props = editTarget.feature.properties;
         delete props.bridge;

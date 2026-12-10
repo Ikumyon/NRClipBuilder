@@ -1,10 +1,7 @@
 import type { Command, MapEvent, QtBridge } from "./types.ts";
 
 /** Each effect owns its subscription; late Qt callbacks cannot revive it. */
-export function connectBackend(
-  onCommand: (command: Command) => void,
-  onConnected: () => void,
-) {
+export function connectBackend(onCommand: (command: Command) => void) {
   let bridge: QtBridge | undefined;
   let disposed = false;
   const receive = (raw: string) => {
@@ -16,7 +13,6 @@ export function connectBackend(
       if (disposed) return;
       bridge = channel.objects.bridge;
       bridge.command.connect(receive);
-      onConnected();
       bridge.receive(JSON.stringify({ type: "ready" } satisfies MapEvent));
     });
   } else if (window.NRCLIP_PREVIEW) {

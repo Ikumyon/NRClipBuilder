@@ -8,13 +8,17 @@ A railway GIS editor and NIMBY Rails exporter for Windows x64 and Ubuntu 24.04+ 
 
 Ready-to-run packages are available from [GitHub Release Assets](https://github.com/Ikumyon/NRClipBuilder/releases). No Python installation is required. Extract the ZIP or tar.gz, keep the entire directory and launch NRClipBuilder.
 
+On Linux, launching the packaged application registers NRClipBuilder in your application menu. If you move the extracted directory, launch NRClipBuilder directly from its new location once to update the menu entry.
+
 Linux packages include a Fcitx 4/5 input plugin built against the bundled Qt. The desktop still needs a running Fcitx service and an input engine such as Mozc. Rust honors an explicit `QT_IM_MODULE`, or otherwise selects Fcitx/IBus from `XMODIFIERS`. It sets `QT_IM_MODULES` to the same value so conflicting settings cannot select a different input method. Without either selection, Qt keeps its own input-method choice.
 
 Elevation is requested when the pointer stops over the map. A separate map field displays the coordinates and error details for network errors, HTTP failures, five-second timeouts, missing coverage, and invalid responses, including while selecting a BBox.
 
 While drawing, the map displays the distance and gradient (‰) from the last vertex to the rubber band endpoint. Clicking starts the vertex elevation request; pausing the pointer for 600 ms updates the gradient using both endpoint heights. The endpoint follows snapping. The gradient shows “…” while loading and “—” at zero distance.
 
-Click a snapped existing node to extend or connect a line. Drag draft vertices to move them; right-click a vertex to delete it, or the map to remove the last vertex. Right-click an empty draft to leave drawing mode. Hover drawn segments and saved manual segments for endpoint heights, distance and gradient. Feature attributes remain hover tooltips.
+Click a snapped existing node to extend or connect a line. Drag draft vertices to move them. Right-click a vertex to delete it or right-click the map to remove the last vertex. Right-click an empty draft to leave drawing mode. Hover near any line to see its endpoint elevations, length along the line, average gradient, and feature attributes.
+
+For connected bridge spans, the map estimates track elevation from the heights at the two ends of the run. It also shows the estimated height above the ground at the pointer. A numeric `girder_depth_m` property supplies the depth below the track for estimating under-bridge clearance.
 
 NRC1 conversion removes unnecessary control points while checking the reconstructed game curves against the input in ground metres. Junctions, structure boundaries, shape tolerance and maximum spacing remain constraints, including on constant-radius curves. Shape checking precedes scaling. Exports exceeding 50,000 final nodes stop with the actual count; tolerance is never increased automatically to fit the limit.
 

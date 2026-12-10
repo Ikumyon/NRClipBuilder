@@ -57,6 +57,9 @@ class ApplicationService(QObject):
         self.save_timer.setSingleShot(True)
         self.save_timer.setInterval(750)
         self.save_timer.timeout.connect(self.save)
+        self.version_timer = QTimer(self)
+        self.version_timer.setSingleShot(True)
+        self.version_timer.timeout.connect(self._save_periodic_version)
         self.render_timer = QTimer(self)
         self.render_timer.setSingleShot(True)
         self.render_timer.setInterval(180)
@@ -143,6 +146,23 @@ class ApplicationService(QObject):
         self.jobs.submit("open", inspect, done)
 
     def restore_session(self, payload):
+        self._restore_session(lambda: payload, "open-session")
+
+    def restore_version(self, path):
+        self._restore_session(lambda: self.repository.read_json(path), "restore-version")
+
+    def _restore_session(self, read, reason):
+        def prepare(token):
+            return self._build_session(self.repository.decode(read()), token)
+
+        def install(session):
+            self._install_session(session)
+            self.save_pending = True
+            self.session_restored.emit()
+
+        self._protected_operation(reason, install, prepare=prepare, failed=self._session_error)
+
+    def _protected_operation(self, reason, apply, *, prepare=None, failed=None):
         if self.restoring:
             return
         self.restoring = True
@@ -151,31 +171,45 @@ class ApplicationService(QObject):
         def resume():
             self.restoring = False
             self.restoring_changed.emit(False)
-
-        def done(session):
-            self.save_timer.stop()
-            self.render_timer.stop()
-            self._install_session(session)
-            self.save_pending = True
-            self.session_restored.emit()
-            resume()
-            self.save_timer.start()
-            self.render()
-
-        def failed(error):
-            resume()
             if self.save_pending:
                 self.save_timer.start()
             self.render_timer.start()
-            self._session_error(error)
+
+        def done(result):
+            try:
+                apply(result)
+            finally:
+                resume()
+
+        def failure(error):
+            resume()
+            if failed:
+                failed(error)
+            else:
+                self.failed.emit(str(error))
 
         def begin():
-            # Let existing jobs finish against the current session before replacing it.
+            # Drain workers before capturing the complete pre-operation state.
             if self.jobs.inflight or self.edit_busy:
                 QTimer.singleShot(50, begin)
                 return
-            self.jobs.submit("restore", lambda token: self._build_session(self.repository.decode(payload), token),
-                             done, failed)
+            try:
+                snapshot = self._capture_session() if self.initialized else None
+            except Exception as error:
+                failure(f"{self.text('version_save_failed')}\n{error}")
+                return
+
+            def checkpoint(token):
+                result = prepare(token) if prepare else None
+                if snapshot is not None:
+                    try:
+                        data = self._encode_session(snapshot, token)
+                        self.repository.write_version(data, reason, token)
+                    except Exception as error:
+                        raise ValueError(f"{self.text('version_save_failed')}\n{error}") from error
+                return result
+
+            self.jobs.submit("checkpoint", checkpoint, done, failure)
 
         begin()
 
@@ -194,28 +228,54 @@ class ApplicationService(QObject):
         if self.jobs.running("save") or self.edit_busy:
             self.save_timer.start()
             return
-        metadata = self.state.metadata()
-        datasets = {layer.id: self.engine.capture(layer.id) for layer in self.state.layers if layer.kind != "tile"}
+        snapshot = self._capture_session()
+        self.version_timer.stop()
         self.save_pending = False
 
         def write(token):
-            features = {key: json.loads(snapshot.geojson(token))["features"] for key, snapshot in datasets.items()}
-            features[HISTORY_ID] = [
-                {**feature, "id": f'{item["id"]}:{feature["id"]}'}
-                for item in metadata["history"] for feature in item["geojson"]["features"]
-            ]
-            self.repository.write(metadata, features, token)
+            data = self._encode_session(snapshot, token)
+            self.repository.write_data(data, token)
+            try:
+                return self.repository.write_periodic_version(data, token), None
+            except (OSError, ValueError) as error:
+                return None, str(error)
 
-        def done(_):
+        def done(result):
+            next_version_ms, version_error = result
+            if next_version_ms is not None:
+                self.version_timer.start(next_version_ms)
             if self.save_pending:
                 self.save_timer.start()
             else:
                 self.message.emit(self.text("session_saved", path=self.repository.path))
+            if version_error is not None:
+                self.failed.emit(f"{self.text('version_save_failed')}\n{version_error}")
 
         def failed(error):
             self.save_pending = True
             self.failed.emit(f"{self.text('session_save_failed')}\n{error}")
         self.jobs.submit("save", write, done, failed)
+
+    def _save_periodic_version(self):
+        if self.restoring:
+            self.version_timer.start(750)
+        else:
+            self.save()
+
+    def _capture_session(self):
+        metadata = self.state.metadata()
+        datasets = {layer.id: self.engine.capture(layer.id) for layer in self.state.layers
+                    if layer.kind != "tile" and layer.id != HISTORY_ID}
+        return metadata, datasets
+
+    def _encode_session(self, snapshot, token):
+        metadata, datasets = snapshot
+        features = {key: json.loads(dataset.geojson(token))["features"] for key, dataset in datasets.items()}
+        features[HISTORY_ID] = [
+            {**feature, "id": f'{item["id"]}:{feature["id"]}'}
+            for item in metadata["history"] for feature in item["geojson"]["features"]
+        ]
+        return self.repository.encode(metadata, features, token)
 
     def add_features(self, name, features, source=None):
         layer = Layer(name=name, source=source)
@@ -308,6 +368,10 @@ class ApplicationService(QObject):
         layer = self.state.layer(layer_id)
         if not layer or layer.kind == "history":
             return
+        self._protected_operation("remove-layer", lambda _: self._remove_layer(layer))
+
+    def _remove_layer(self, layer):
+        layer_id = layer.id
         self.state.layers.remove(layer)
         for history in (self.undo, self.redo):
             history[:] = [entry for entry in history if entry[0] != layer_id]
@@ -319,7 +383,7 @@ class ApplicationService(QObject):
             self.state.selected = None
         self.touch()
 
-    def edit(self, layer_id, feature, committed=None):
+    def edit(self, layer_id, feature):
         layer = self.state.layer(layer_id)
         if not layer or layer.kind != "data":
             raise ValueError(self.text("editable_layer_required"))
@@ -327,21 +391,17 @@ class ApplicationService(QObject):
         def record(old):
             self.undo.append((layer_id, old))
             self.redo.clear()
-            if committed:
-                committed()
+        self._queue_edit(layer_id, [feature] if isinstance(feature, dict) else feature, record)
 
-        self._queue_edit(layer_id, [feature] if isinstance(feature, dict) else feature, record,
-                         draft_commit=committed is not None)
-
-    def _queue_edit(self, layer_id, features, record, *, draft_commit=False):
-        self.edits.append((layer_id, features, record, draft_commit))
+    def _queue_edit(self, layer_id, features, record):
+        self.edits.append((layer_id, features, record))
         self._next_edit()
 
     def _next_edit(self):
         if self.edit_busy or not self.edits:
             return
         self.edit_busy = True
-        layer_id, features, record, draft_commit = self.edits.popleft()
+        layer_id, features, record = self.edits.popleft()
 
         def update(token):
             return json.loads(self.engine.edit_many(layer_id, json.dumps(features, ensure_ascii=False), token))
@@ -352,15 +412,11 @@ class ApplicationService(QObject):
                 layer.revision += 1
                 record(old)
                 self.touch()
-            elif draft_commit:
-                self.draft_committing = False
-                self.changed.emit()
             self.edit_busy = False
             self._next_edit()
 
         def failure(error):
             self.edit_busy = False
-            self.draft_committing = False
             if str(error) == "cancelled":
                 self.edits.clear()
                 self.message.emit(self.text("operation_cancelled"))
@@ -394,48 +450,68 @@ class ApplicationService(QObject):
         self.touch()
 
     def delete_history(self, ids):
+        if any(item["id"] in ids for item in self.state.history):
+            self._protected_operation("delete-history", lambda _: self._delete_history(ids))
+
+    def _delete_history(self, ids):
         self.state.history = [item for item in self.state.history if item["id"] not in ids]
         self.state.selected_history = None
         self.state.bbox = None
         self.state.filter["bbox"] = None
         self.rebuild_history()
 
-    def finish_draft(self, name):
-        if self.draft_committing:
+    def discard_draft(self):
+        if self.draft_committing or not self.state.draft.get("points"):
             return
-        segments = self.state.draft.get("segments", [])
+
+        def discard(_):
+            self.state.draft = {"points": [], "segments": []}
+            self.touch()
+
+        self._protected_operation("discard-draft", discard)
+
+    def finish_draft(self, name):
+        name = name.strip()
+        if not name or self.draft_committing or self.restoring:
+            return
+        original = self.state.draft
+        segments = original.get("segments", [])
         if not segments:
             return
-        self.draft_committing = True
-        layer = self.state.layer(self.state.selected)
-        if not layer or layer.kind != "data":
-            layer = Layer(name)
-            # Register the empty dataset through the same worker path, then enqueue edits.
-            def initialized(_):
-                self._added(layer)
-                self._draft_features(layer, name, segments)
-            def failed(error):
-                self.draft_committing = False
-                self.failed.emit(str(error))
-            self.jobs.submit(f"add:{layer.id}", lambda token: self.engine.register(layer.id, "[]", token), initialized, failed, lambda: failed("cancelled"))
-        else:
-            self._draft_features(layer, name, segments)
-
-    def _draft_features(self, layer, name, segments):
+        layer = Layer(name)
         features = []
-        for segment in segments:
+        for index, segment in enumerate(segments):
             structure = segment.get("structure", "ground")
-            props = {"name": name, "railway": "rail", "_manual_segment": True, "layer": {"ground": "0", "bridge": "1", "tunnel": "-1"}[structure]}
+            props = {
+                "name": name, "railway": "rail", "_manual_segment": True,
+                "_manual_line_id": layer.id, "_manual_line_order": index,
+                "layer": {"ground": "0", "bridge": "1", "tunnel": "-1"}[structure],
+            }
             if structure != "ground":
                 props["bridge" if structure == "bridge" else "tunnel"] = "yes"
             features.append({"type": "Feature", "id": uuid4().hex, "properties": props,
                              "geometry": {"type": "LineString", "coordinates": segment["coordinates"]}})
-        original = self.state.draft
-        def clear_committed_draft():
+        self.draft_committing = True
+        self.changed.emit()
+
+        def register(token):
+            self.engine.register(layer.id, json.dumps(features, ensure_ascii=False), token)
+
+        def done(_):
             self.draft_committing = False
             if self.state.draft is original:
                 self.state.draft = {"points": [], "segments": []}
-        self.edit(layer.id, features, committed=clear_committed_draft)
+            self.undo.append((layer.id, [{"id": feature["id"], "geometry": None} for feature in features]))
+            self.redo.clear()
+            self._added(layer)
+
+        def failed(error):
+            self.draft_committing = False
+            self.changed.emit()
+            if error is not None:
+                self.failed.emit(str(error))
+
+        self.jobs.submit(f"add:{layer.id}", register, done, failed, lambda: failed(None))
 
     def prepare_export(self, history_id=None):
         if self.edit_busy or self.edits:
@@ -461,12 +537,13 @@ class ApplicationService(QObject):
         if self.jobs.running("export"):
             raise ValueError(self.text("export_running"))
         options = {**options, "name": Path(path).stem}
+        retain_existing = options.pop("retain_existing", False) and format == "nrclip"
 
         def convert(token):
             data, geojson = request.batch.export(format, json.dumps(options), token)
             geojson = json.loads(geojson)
             token.check()
-            _native.atomic_write(str(path), data)
+            _native.atomic_write(str(path), data, retain_existing)
             # After the commit, deliver completion even if cancellation arrives.
             return geojson
 

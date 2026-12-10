@@ -50,7 +50,7 @@ export type Command =
   | { type: "locale"; language: string; strings: Strings }
   | { type: "view"; view: View };
 export type MapEvent =
-  | { type: "ready" | "rendered" | "fetch_osm" | "finish_draft" | "draw_end" }
+  | { type: "ready" | "rendered" | "finish_draft" | "draw_end" }
   | { type: "edit"; layer_id: string; feature: MapFeature }
   | { type: "history"; id: string }
   | { type: "bbox"; bbox: BBox }
