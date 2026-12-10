@@ -106,7 +106,7 @@
   "dialog_add_map_title": "背景地図を追加",
   "dialog_map_name_placeholder": "例: 国土地理院地図",
   "dialog_map_url_placeholder": "例: https://example.com/{z}/{x}/{y}.png",
-  "dialog_map_attr_placeholder": "例: &copy; Map providers",
+  "dialog_map_attr_placeholder": "例: &copy; 地図提供元",
   "dialog_label_map_name": "背景地図名",
   "dialog_label_map_url": "タイルURL",
   "dialog_label_map_attr": "著作権表記",
